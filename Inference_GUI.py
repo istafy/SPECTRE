@@ -1,9 +1,21 @@
 import sys
 import os
+
+# Set matplotlib backend BEFORE mne imports it — prevents Qt conflict in frozen exe
+os.environ.setdefault('MPLBACKEND', 'Agg')
+
+# PyInstaller DLL path resolution fix for PyTorch `c10.dll` WinError 1114
+if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
+    torch_lib = os.path.join(sys._MEIPASS, 'torch', 'lib')
+    if os.path.exists(torch_lib):
+        os.environ['PATH'] = torch_lib + ';' + os.environ.get('PATH', '')
+        if hasattr(os, 'add_dll_directory'):
+            os.add_dll_directory(torch_lib)
+
+import torch
 import numpy as np
 import scipy.io as sio
 import mne
-import torch
 from datetime import timedelta
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QVBoxLayout, QWidget, QPushButton, QLabel, QHBoxLayout,
@@ -16,6 +28,17 @@ import pyqtgraph as pg
 # Import model inference dependencies
 from SeizureClassifier import SeizureClassifier
 from Inference import sliding_window_inference, ensure_duration_filter, bandpass_filter
+
+
+def app_dir():
+    """Return the directory where the application (and its data files) lives.
+    When running from PyInstaller, this is the folder next to the .exe.
+    When running as a script, this is the script's directory.
+    """
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
 
 pg.setConfigOption('background', 'w')
 pg.setConfigOption('foreground', 'k')
@@ -38,20 +61,47 @@ class ConfigDialog(QDialog):
         self.setWindowTitle("Inference Setup")
         layout = QVBoxLayout(self)
 
-        # EDF path
-        layout.addWidget(QLabel("EDF File Path:"))
+        # Mode toggle
+        from PyQt5.QtWidgets import QRadioButton, QButtonGroup, QGroupBox
+        mode_box = QGroupBox("Input Mode")
+        mode_row = QHBoxLayout(mode_box)
+        self.radio_file   = QRadioButton("Single File")
+        self.radio_folder = QRadioButton("Folder (recursive)")
+        self.radio_file.setChecked(True)
+        mode_row.addWidget(self.radio_file)
+        mode_row.addWidget(self.radio_folder)
+        layout.addWidget(mode_box)
+        self.radio_file.toggled.connect(self._toggle_mode)
+
+        # Single file row
+        self.file_label = QLabel("EDF File Path:")
+        layout.addWidget(self.file_label)
         path_row = QHBoxLayout()
         self.file_input = QLineEdit()
         browse = QPushButton("Browse")
         browse.clicked.connect(self.browse_edf)
         path_row.addWidget(self.file_input)
         path_row.addWidget(browse)
-        layout.addLayout(path_row)
+        self.file_row_widget = QWidget(); self.file_row_widget.setLayout(path_row)
+        layout.addWidget(self.file_row_widget)
+
+        # Folder row (hidden initially)
+        self.folder_label = QLabel("Folder Path:")
+        layout.addWidget(self.folder_label)
+        folder_row = QHBoxLayout()
+        self.folder_input = QLineEdit("")
+        browse_folder = QPushButton("Browse")
+        browse_folder.clicked.connect(self.browse_folder)
+        folder_row.addWidget(self.folder_input)
+        folder_row.addWidget(browse_folder)
+        self.folder_row_widget = QWidget(); self.folder_row_widget.setLayout(folder_row)
+        layout.addWidget(self.folder_row_widget)
+        self.folder_label.hide(); self.folder_row_widget.hide()
 
         # Model path
         layout.addWidget(QLabel("Model Path:"))
         m_row = QHBoxLayout()
-        self.model_input = QLineEdit("best_seizure_model_V2.pth")
+        self.model_input = QLineEdit(os.path.join(app_dir(), "best_seizure_model_V2.pth"))
         m_browse = QPushButton("Browse")
         m_browse.clicked.connect(self.browse_model)
         m_row.addWidget(self.model_input)
@@ -84,36 +134,55 @@ class ConfigDialog(QDialog):
         buttons.addWidget(ok); buttons.addWidget(cancel)
         layout.addLayout(buttons)
 
+    def _toggle_mode(self, file_mode):
+        self.file_label.setVisible(file_mode)
+        self.file_row_widget.setVisible(file_mode)
+        self.folder_label.setVisible(not file_mode)
+        self.folder_row_widget.setVisible(not file_mode)
+
     def browse_edf(self):
         p, _ = QFileDialog.getOpenFileName(self, "Select EDF File",
-                                           r"M:\Alex\Seizure data", "EDF Files (*.edf)")
+                                           "", "EDF Files (*.edf)")
         if p: self.file_input.setText(p)
+
+    def browse_folder(self):
+        p = QFileDialog.getExistingDirectory(self, "Select Folder",
+                                             "")
+        if p: self.folder_input.setText(p)
 
     def browse_model(self):
         p, _ = QFileDialog.getOpenFileName(self, "Select Model", "", "Model Files (*.pth)")
         if p: self.model_input.setText(p)
 
     def get_values(self):
+        folder_mode = self.radio_folder.isChecked()
         return {
-            "edf_path"  : self.file_input.text(),
-            "model_path": self.model_input.text(),
-            "threshold" : self.thr_spin.value(),
-            "keywords"  : [self.lp_input.text().strip(),
-                           self.rf_input.text().strip(),
-                           self.emg_input.text().strip()],
+            "folder_mode" : folder_mode,
+            "edf_path"    : self.file_input.text().strip().strip('"').strip("'"),
+            "folder_path" : self.folder_input.text().strip().strip('"').strip("'"),
+            "model_path"  : self.model_input.text().strip().strip('"').strip("'"),
+            "threshold"   : self.thr_spin.value(),
+            "keywords"    : [self.lp_input.text().strip(),
+                             self.rf_input.text().strip(),
+                             self.emg_input.text().strip()],
         }
 
 # ============================================================ Main Viewer
 class MainViewer(QMainWindow):
-    def __init__(self, edf_path, model_path, threshold, keywords):
+    def __init__(self, edf_list, model_path, threshold, keywords, folder_mode=False):
         super().__init__()
         self.setWindowTitle("Seizure Event Validation")
         self.setGeometry(100, 100, 1280, 820)
 
-        self.edf_path   = edf_path
+        # File list state
+        self.edf_list   = edf_list
+        self.edf_idx    = 0
+        self.edf_path   = edf_list[0]
         self.model_path = model_path
         self.threshold  = threshold
+        self.merge_gap  = 30
         self.keywords   = keywords
+        self.folder_mode = folder_mode
 
         # Data state
         self.fs            = 0
@@ -134,15 +203,23 @@ class MainViewer(QMainWindow):
         self.time_axis        = None
         self.base_ylims       = []
 
-        self._slider_from_code = False
+        self._slider_from_code  = False
+        self._region_updating   = False   # guard against recursive region sync
 
         self.setup_gui()
+        self._install_shortcuts()
         self.run_inference_pipeline()
 
     # ---------------------------------------------------------------- GUI
     def setup_gui(self):
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
+        # Global stylesheet to increase font size for interactables
+        main_widget.setStyleSheet("""
+            QPushButton, QSpinBox, QDoubleSpinBox, QLabel {
+                font-size: 14px;
+            }
+        """)
         layout = QVBoxLayout(main_widget)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(6)
@@ -152,6 +229,20 @@ class MainViewer(QMainWindow):
         self.info_label.setAlignment(Qt.AlignCenter)
         self.info_label.setStyleSheet("font-size: 14px; font-weight: bold;")
         layout.addWidget(self.info_label)
+
+        # TP / FP Counters
+        self.counter_label = QLabel("Confirmed (TP): 0   |   Rejected (FP): 0")
+        self.counter_label.setAlignment(Qt.AlignCenter)
+        self.counter_label.setStyleSheet("font-size: 13px; color: #444;")
+        layout.addWidget(self.counter_label)
+
+        # Persistent filename label — always visible
+        self.filename_label = QLabel("")
+        self.filename_label.setAlignment(Qt.AlignCenter)
+        self.filename_label.setStyleSheet(
+            "font-size: 12px; color: #555; padding: 2px 0;"
+        )
+        layout.addWidget(self.filename_label)
 
         # Three plots (same structure as Event_labeler)
         self.plot_container = QWidget()
@@ -169,7 +260,8 @@ class MainViewer(QMainWindow):
             p.setTitle(title)
             p.setXRange(-self.context_s, self.context_s, padding=0)
             c = p.plot([], [], pen=pg.mkPen(NAVY, width=1))
-            region = pg.LinearRegionItem(values=[1e9, 1e9], movable=False, brush=GRAY_ALPHA)
+            region = pg.LinearRegionItem(values=[1e9, 1e9], movable=True, brush=GRAY_ALPHA)
+            region.sigRegionChangeFinished.connect(self.on_region_changed)
             p.addItem(region)
             self.plots.append(p)
             self.curves.append(c)
@@ -181,16 +273,47 @@ class MainViewer(QMainWindow):
         # Controls
         ctrl = QHBoxLayout()
 
-        ctrl.addWidget(QLabel("Threshold:"))
+        # Settings Group
+        ctrl.addWidget(QLabel("Confidence Threshold:"))
         self.thr_spin = QDoubleSpinBox()
         self.thr_spin.setRange(0.01, 1.0)
         self.thr_spin.setSingleStep(0.05)
         self.thr_spin.setValue(self.threshold)
         self.thr_spin.valueChanged.connect(self.on_threshold_changed)
         ctrl.addWidget(self.thr_spin)
+        ctrl.addSpacing(15)
 
+        ctrl.addWidget(QLabel("Merge Gap (s):"))
+        self.merge_spin = QSpinBox()
+        self.merge_spin.setRange(0, 300)
+        self.merge_spin.setSingleStep(1)
+        self.merge_spin.setValue(self.merge_gap)
+        self.merge_spin.valueChanged.connect(self.on_merge_gap_changed)
+        ctrl.addWidget(self.merge_spin)
+        ctrl.addSpacing(15)
+
+        ctrl.addWidget(QLabel("Y Gain:"))
+        self.y_gain_spin = QDoubleSpinBox()
+        self.y_gain_spin.setRange(0.1, 100.0)
+        self.y_gain_spin.setSingleStep(0.1)
+        self.y_gain_spin.setValue(1.0)
+        self.y_gain_spin.setDecimals(1)
+        self.y_gain_spin.setFixedWidth(70)
+        self.y_gain_spin.valueChanged.connect(self.on_y_gain_changed)
+        ctrl.addWidget(self.y_gain_spin)
+
+        btn_reset_all = QPushButton("Reset All")
+        btn_reset_all.clicked.connect(self.reset_view)
+        ctrl.addSpacing(5)
+        ctrl.addWidget(btn_reset_all)
+
+        ctrl.addStretch()
+
+        # Buttons Group
         self.btn_prev    = QPushButton("◀ Prev Event")
         self.btn_next    = QPushButton("Next Event ▶")
+        self.btn_add     = QPushButton("Add (+)")
+        self.btn_add.setStyleSheet("background-color: lightblue;")
         self.btn_confirm = QPushButton("Confirm (Y)")
         self.btn_confirm.setStyleSheet("background-color: lightgreen;")
         self.btn_reject  = QPushButton("Reject (N)")
@@ -199,29 +322,47 @@ class MainViewer(QMainWindow):
 
         self.btn_prev.clicked.connect(self.prev_event)
         self.btn_next.clicked.connect(self.next_event)
+        self.btn_add.clicked.connect(self.add_manual_event)
         self.btn_confirm.clicked.connect(lambda: self.set_status('confirmed'))
         self.btn_reject.clicked.connect(lambda: self.set_status('rejected'))
         self.btn_save.clicked.connect(self.save_results)
 
-        for btn in [self.btn_prev, self.btn_confirm, self.btn_reject,
+        for btn in [self.btn_prev, self.btn_add, self.btn_confirm, self.btn_reject,
                     self.btn_next, self.btn_save]:
             ctrl.addWidget(btn)
-
-        # Y axis gain
-        ctrl.addWidget(QLabel("  Y Gain:"))
-        self.y_gain_spin = QDoubleSpinBox()
-        self.y_gain_spin.setRange(0.1, 100.0)
-        self.y_gain_spin.setSingleStep(0.5)
-        self.y_gain_spin.setValue(1.0)
-        self.y_gain_spin.setDecimals(1)
-        self.y_gain_spin.setFixedWidth(70)
-        self.y_gain_spin.valueChanged.connect(self.on_y_gain_changed)
-        ctrl.addWidget(self.y_gain_spin)
-        btn_reset_y = QPushButton("Reset Y")
-        btn_reset_y.clicked.connect(self.reset_ylims)
-        ctrl.addWidget(btn_reset_y)
+            ctrl.addSpacing(5)
 
         layout.addLayout(ctrl)
+
+        # File navigation row
+        file_nav = QHBoxLayout()
+        self.file_label = QLabel("File 1 / 1")
+        self.file_label.setStyleSheet("font-weight: bold; color: #333;")
+        
+        self.view_centre_label = QLabel("View centre: 00:00:00")
+        self.view_centre_label.setStyleSheet("font-weight: normal; color: #555;")
+        
+        self.btn_prev_file = QPushButton("◀ Prev File")
+        self.btn_next_file = QPushButton("Next File ▶")
+        self.btn_prev_file.clicked.connect(self.prev_file)
+        self.btn_next_file.clicked.connect(self.next_file)
+        
+        file_nav.addWidget(self.btn_prev_file)
+        file_nav.addWidget(self.file_label)
+        file_nav.addSpacing(20)
+        file_nav.addWidget(self.view_centre_label, stretch=1)
+        file_nav.addWidget(self.btn_next_file)
+
+        # New File / New Folder button — eliminates need to relaunch
+        self.btn_new = QPushButton("📂  New Folder" if self.folder_mode else "📄  New File")
+        self.btn_new.clicked.connect(self.open_new_folder if self.folder_mode else self.open_new_file)
+        file_nav.addWidget(self.btn_new)
+
+        self.file_nav_widget = QWidget()
+        self.file_nav_widget.setLayout(file_nav)
+        layout.addWidget(self.file_nav_widget)
+        # Always show — New File/Folder button is useful even in single-file mode
+        self.file_nav_widget.setVisible(True)
 
         # Slider — scrubs the ENTIRE recording, just like Event_labeler
         self.slider = QSlider(Qt.Horizontal)
@@ -232,12 +373,15 @@ class MainViewer(QMainWindow):
         self.slider.valueChanged.connect(self.slider_moved)
         layout.addWidget(self.slider)
 
-    # ---------------------------------------------------------------- Keys
-    def keyPressEvent(self, event):
-        if   event.key() == Qt.Key_Y:     self.set_status('confirmed')
-        elif event.key() == Qt.Key_N:     self.set_status('rejected')
-        elif event.key() == Qt.Key_Right: self.scroll_view(+self.step_s)
-        elif event.key() == Qt.Key_Left:  self.scroll_view(-self.step_s)
+
+    # ---------------------------------------------------------------- Keys (window-level shortcuts — work regardless of focus)
+    def _install_shortcuts(self):
+        from PyQt5.QtWidgets import QShortcut
+        from PyQt5.QtGui    import QKeySequence
+        QShortcut(QKeySequence(Qt.Key_Y),     self).activated.connect(lambda: self.set_status('confirmed'))
+        QShortcut(QKeySequence(Qt.Key_N),     self).activated.connect(lambda: self.set_status('rejected'))
+        QShortcut(QKeySequence(Qt.Key_Right), self).activated.connect(lambda: self.scroll_view(+self.step_s))
+        QShortcut(QKeySequence(Qt.Key_Left),  self).activated.connect(lambda: self.scroll_view(-self.step_s))
 
     # ---------------------------------------------------------------- Y axis zoom
     def apply_ylims(self):
@@ -259,9 +403,55 @@ class MainViewer(QMainWindow):
         self.y_gain_spin.blockSignals(False)
         self.apply_ylims()
 
-    # ---------------------------------------------------------------- Threshold
+    def reset_view(self):
+        self.reset_ylims()
+        for p in self.plots:
+            p.setXRange(-self.context_s, self.context_s, padding=0)
+
+    # ---------------------------------------------------------------- Manual boundary editing
+    def on_region_changed(self, region):
+        """Called when user drags a region edge. Updates event bounds and syncs all channels."""
+        if self._region_updating or not self.events:
+            return
+        if self.current_event_idx >= len(self.events):
+            return
+
+        # Convert relative region back to absolute seconds
+        r0, r1 = region.getRegion()
+        new_start = self.view_center_s + r0
+        new_end   = self.view_center_s + r1
+
+        # Clamp to recording bounds
+        total_s = self.filtered_data.shape[1] / self.fs if self.filtered_data is not None else 1e9
+        new_start = float(np.clip(new_start, 0, total_s))
+        new_end   = float(np.clip(new_end,   0, total_s))
+        if new_end <= new_start:
+            return   # invalid drag, ignore
+
+        # Store updated bounds
+        ev = self.events[self.current_event_idx]
+        ev['start'] = new_start
+        ev['end']   = new_end
+
+        # Sync the other two channel regions without retriggering this handler
+        self._region_updating = True
+        for r in self.region_items:
+            if r is not region:
+                r.setRegion([r0, r1])
+        self._region_updating = False
+
+        self.update_info_label()
+
+    # ---------------------------------------------------------------- Settings
     def on_threshold_changed(self, value):
         self.threshold = value
+        self.recompute_events()
+
+    def on_merge_gap_changed(self, value):
+        self.merge_gap = value
+        self.recompute_events()
+
+    def recompute_events(self):
         if not hasattr(self, 'seizure_prob'):
             return
         pred = (self.seizure_prob > self.threshold).astype(int)
@@ -269,9 +459,10 @@ class MainViewer(QMainWindow):
         self.events = self.extract_events(pred)
         self.current_event_idx = 0
         if not self.events:
-            self.info_label.setText(f"No events at threshold {self.threshold:.2f}")
+            self.info_label.setText(f"No events found.")
             for r in self.region_items:
                 r.setRegion([1e9, 1e9])
+            self.update_info_label()
         else:
             self.jump_to_event(0)
 
@@ -367,6 +558,19 @@ class MainViewer(QMainWindow):
         self.slider.setMaximum(int(total_s))
         self.view_center_s = self.context_s   # start near the beginning
 
+        # Update file nav bar
+        n_files = len(self.edf_list)
+        self.file_label.setText(
+            f"File {self.edf_idx + 1} / {n_files}:  {os.path.basename(self.edf_path)}"
+        )
+        self.btn_prev_file.setEnabled(self.edf_idx > 0)
+        self.btn_next_file.setEnabled(self.edf_idx < n_files - 1)
+
+        # Always-visible filename indicator
+        fname = os.path.basename(self.edf_path)
+        self.filename_label.setText(f"📄  {fname}")
+        self.setWindowTitle(f"Seizure Validation — {fname}")
+
         progress.setValue(100)
         progress.close()
 
@@ -386,7 +590,13 @@ class MainViewer(QMainWindow):
                 start = i
                 while i < len(pred_labels) and pred_labels[i] == 1:
                     i += 1
-                events.append({'start': start, 'end': i, 'status': 'unconfirmed'})
+                
+                # Check for merging with previous event
+                if events and (start - events[-1]['end']) <= self.merge_gap:
+                    events[-1]['end'] = float(i)
+                    events[-1]['status'] = 'unconfirmed' # reset status if merged
+                else:
+                    events.append({'start': float(start), 'end': float(i), 'status': 'unconfirmed'})
             else:
                 i += 1
         return events
@@ -455,6 +665,19 @@ class MainViewer(QMainWindow):
         self.plot_view()
 
     # ---------------------------------------------------------------- Event nav
+    def add_manual_event(self):
+        if self.filtered_data is None: return
+        start = max(0, self.view_center_s - 5)
+        end = start + 10
+        total_s = self.filtered_data.shape[1] / self.fs
+        end = min(end, total_s)
+        
+        new_ev = {'start': float(start), 'end': float(end), 'status': 'unconfirmed'}
+        self.events.append(new_ev)
+        self.events.sort(key=lambda e: e['start'])
+        self.current_event_idx = self.events.index(new_ev)
+        self.plot_view()
+
     def jump_to_event(self, idx):
         self.current_event_idx = idx
         ev = self.events[idx]
@@ -469,19 +692,107 @@ class MainViewer(QMainWindow):
         if self.current_event_idx < len(self.events) - 1:
             self.jump_to_event(self.current_event_idx + 1)
 
+    # ---------------------------------------------------------------- File nav
+    def load_file(self, idx):
+        """Reset all state and run the pipeline on edf_list[idx]."""
+        self.edf_idx  = idx
+        self.edf_path = self.edf_list[idx]
+
+        # Reset data state
+        self.filtered_data    = None
+        self.events           = []
+        self.current_event_idx = 0
+        self.base_ylims       = []
+        self.view_center_s    = self.context_s
+        if hasattr(self, 'seizure_prob'):
+            del self.seizure_prob
+
+        # Clear plots
+        for c in self.curves:
+            c.setData([], [])
+        for r in self.region_items:
+            r.setRegion([1e9, 1e9])
+
+        # Update file nav label
+        n_files = len(self.edf_list)
+        self.file_label.setText(
+            f"File {idx + 1} / {n_files}:  {os.path.basename(self.edf_path)}"
+        )
+        self.btn_prev_file.setEnabled(idx > 0)
+        self.btn_next_file.setEnabled(idx < n_files - 1)
+
+        # Reset Y gain spinbox
+        self.y_gain = 1.0
+        self.y_gain_spin.blockSignals(True)
+        self.y_gain_spin.setValue(1.0)
+        self.y_gain_spin.blockSignals(False)
+
+        self.info_label.setText(f"Loading {os.path.basename(self.edf_path)}…")
+        QApplication.processEvents()
+        self.run_inference_pipeline()
+
+    def prev_file(self):
+        if self.edf_idx > 0:
+            self.load_file(self.edf_idx - 1)
+
+    def next_file(self):
+        if self.edf_idx < len(self.edf_list) - 1:
+            self.load_file(self.edf_idx + 1)
+
+    def open_new_file(self):
+        """Open a file picker and load the chosen EDF without relaunching."""
+        p, _ = QFileDialog.getOpenFileName(self, "Select EDF File",
+                                           os.path.dirname(self.edf_path),
+                                           "EDF Files (*.edf)")
+        if not p or not os.path.exists(p):
+            return
+        self.edf_list = [p]
+        self.load_file(0)
+
+    def open_new_folder(self):
+        """Open a folder picker, rescan for EDFs, load first file."""
+        import glob
+        p = QFileDialog.getExistingDirectory(self, "Select Folder",
+                                             os.path.dirname(self.edf_path))
+        if not p or not os.path.isdir(p):
+            return
+        edf_list = sorted(glob.glob(os.path.join(p, '**', '*.edf'), recursive=True))
+        if not edf_list:
+            QMessageBox.warning(self, "No EDFs", f"No EDF files found in:\n{p}")
+            return
+        self.edf_list = edf_list
+        # Update Prev/Next File visibility
+        self.file_nav_widget.setVisible(True)
+        self.load_file(0)
+
     # ---------------------------------------------------------------- Status
     def set_status(self, status):
         if not self.events: return
         self.events[self.current_event_idx]['status'] = status
         self.plot_view()
-        if status == 'confirmed':
-            self.next_event()
+        self.next_event()   # always advance after confirm or reject
 
     def update_info_label(self):
         n = len(self.events)
+        
+        tp = sum(1 for e in self.events if e['status'] == 'confirmed')
+        fp = sum(1 for e in self.events if e['status'] == 'rejected')
+        self.counter_label.setText(f"Confirmed (TP): {tp}   |   Rejected (FP): {fp}")
+
+        # Always update view centre timestamp
+        if self.start_time is not None:
+            try:
+                vc = self.start_time + timedelta(seconds=int(self.view_center_s))
+                self.view_centre_label.setText(f"View centre: {vc.strftime('%H:%M:%S')}")
+            except Exception:
+                self.view_centre_label.setText(f"View centre: {self.view_center_s:.1f}s")
+        else:
+            self.view_centre_label.setText(f"View centre: {self.view_center_s:.1f}s")
+
         if n == 0:
             self.info_label.setText("No events detected.")
             return
+
         if self.current_event_idx >= n:
             return
         ev = self.events[self.current_event_idx]
@@ -496,89 +807,108 @@ class MainViewer(QMainWindow):
         else:
             t_str = f"{ev['start']}s → {ev['end']}s"
 
-        view_str = ""
-        if self.start_time is not None:
-            try:
-                vc = self.start_time + timedelta(seconds=int(self.view_center_s))
-                view_str = f"  |  View centre: {vc.strftime('%H:%M:%S')}"
-            except Exception:
-                pass
+        fname = os.path.basename(self.edf_path)
+        n_files = len(self.edf_list)
+        file_str = f"[{self.edf_idx + 1}/{n_files}] {fname}  |  " if n_files > 1 else ""
 
         self.info_label.setText(
-            f"Event {self.current_event_idx + 1}/{n}  |  "
-            f"{t_str}  |  {ev['status'].upper()}{view_str}"
+            f"{file_str}Event {self.current_event_idx + 1}/{n}  |  "
+            f"{t_str}  |  {ev['status'].upper()}"
         )
 
     # ---------------------------------------------------------------- Save
     def save_results(self):
         confirmed = [e for e in self.events if e['status'] == 'confirmed']
-        if not confirmed:
-            QMessageBox.warning(self, "No Events", "No confirmed events to save.")
-            return
 
-        context_duration = 300          # 5 minutes
-        half_ctx         = context_duration / 2.0
-        n_sz             = len(confirmed)
-        samp_5min        = int(context_duration * self.fs)
+        n_sz = len(confirmed)
 
-        context_data      = np.zeros((n_sz, 3, samp_5min), dtype=np.float32)
-        real_clock_format = np.empty(n_sz, dtype=object)
-
-        meta_info = {
-            'num_seizures'          : n_sz,
-            'real_time_index_start' : np.zeros(n_sz),
-            'real_time_index_end'   : np.zeros(n_sz),
-            'center_time'           : np.zeros(n_sz),
-            'sampling_rate'         : self.fs,
-        }
+        # Build one cell-like entry per seizure.
+        # scipy.io stores object arrays as MATLAB cell arrays.
+        eeg1_cells      = np.empty(n_sz, dtype=object)
+        eeg2_cells      = np.empty(n_sz, dtype=object)
+        emg_cells       = np.empty(n_sz, dtype=object)
+        start_s_arr     = np.zeros(n_sz)
+        end_s_arr       = np.zeros(n_sz)
+        duration_s_arr  = np.zeros(n_sz)
+        clock_time_arr  = np.empty(n_sz, dtype=object)
 
         for i, ev in enumerate(confirmed):
-            center = (ev['start'] + ev['end']) / 2.0
-            meta_info['real_time_index_start'][i] = ev['start']
-            meta_info['real_time_index_end'][i]   = ev['end']
-            meta_info['center_time'][i]            = center
+            s_idx = int(ev['start'] * self.fs)
+            e_idx = int(ev['end']   * self.fs)
+            # Clamp to valid range
+            s_idx = max(0, min(s_idx, self.filtered_data.shape[1]))
+            e_idx = max(0, min(e_idx, self.filtered_data.shape[1]))
+
+            eeg1_cells[i] = self.filtered_data[0, s_idx:e_idx].copy()
+            eeg2_cells[i] = self.filtered_data[1, s_idx:e_idx].copy()
+            emg_cells[i]  = self.filtered_data[2, s_idx:e_idx].copy()
+
+            start_s_arr[i]    = ev['start']
+            end_s_arr[i]      = ev['end']
+            duration_s_arr[i] = ev['end'] - ev['start']
 
             if self.start_time is not None:
                 try:
-                    ct = self.start_time + timedelta(seconds=int(center))
-                    real_clock_format[i] = ct.strftime('%Y-%m-%d %H:%M:%S')
+                    rs = self.start_time + timedelta(seconds=int(ev['start']))
+                    clock_time_arr[i] = rs.strftime('%Y-%m-%d %H:%M:%S')
                 except Exception:
-                    real_clock_format[i] = "Unknown"
+                    clock_time_arr[i] = "Unknown"
             else:
-                real_clock_format[i] = "Unknown"
+                clock_time_arr[i] = f"{ev['start']:.1f}s"
 
-            s_idx      = int((center - half_ctx) * self.fs)
-            e_idx      = s_idx + samp_5min
-            pad_before = max(0, -s_idx)
-            pad_after  = max(0, e_idx - self.filtered_data.shape[1])
-            s_idx      = max(0, s_idx)
-            e_idx      = min(self.filtered_data.shape[1], e_idx)
-            chunk      = self.filtered_data[:, s_idx:e_idx]
-            if pad_before > 0 or pad_after > 0:
-                chunk = np.pad(chunk, ((0, 0), (pad_before, pad_after)), mode='constant')
-            context_data[i] = chunk
-
-        meta_info['real_clock_time'] = real_clock_format
+        out_dict = {
+            'eeg1'        : eeg1_cells,
+            'eeg2'        : eeg2_cells,
+            'emg'         : emg_cells,
+            'start_s'     : start_s_arr,
+            'end_s'       : end_s_arr,
+            'duration_s'  : duration_s_arr,
+            'clock_time'  : clock_time_arr,
+            'num_seizures': n_sz,
+            'sampling_rate': self.fs,
+            'source_file' : os.path.abspath(self.edf_path),
+        }
 
         base     = os.path.splitext(os.path.basename(self.edf_path))[0]
         out_path = os.path.join(os.path.dirname(self.edf_path),
                                 f"{base}_Confirmed_Seizures.mat")
-        sio.savemat(out_path, {'context_data': context_data, 'meta_info': meta_info})
+        sio.savemat(out_path, out_dict)
         QMessageBox.information(self, "Saved",
-                                f"Saved {n_sz} confirmed event(s) to:\n{out_path}")
+                                f"Saved {n_sz} seizure(s) to:\n{out_path}")
 
 
 # ============================================================ Entry point
 if __name__ == "__main__":
+    import glob
+    if hasattr(Qt, 'AA_EnableHighDpiScaling'):
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    if hasattr(Qt, 'AA_UseHighDpiPixmaps'):
+        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
 
     dialog = ConfigDialog()
-    if dialog.exec_() == QDialog.Accepted:
-        vals = dialog.get_values()
-        if not os.path.exists(vals['edf_path']):
+    if dialog.exec_() != QDialog.Accepted:
+        sys.exit(0)
+
+    vals = dialog.get_values()
+
+    if vals['folder_mode']:
+        folder = vals['folder_path']
+        if not os.path.isdir(folder):
+            QMessageBox.critical(None, "Error", f"Invalid folder: {folder}")
+            sys.exit(1)
+        edf_list = sorted(glob.glob(os.path.join(folder, '**', '*.edf'), recursive=True))
+        if not edf_list:
+            QMessageBox.critical(None, "Error", f"No EDF files found in:\n{folder}")
+            sys.exit(1)
+    else:
+        edf_path = vals['edf_path']
+        if not os.path.exists(edf_path):
             QMessageBox.critical(None, "Error", "Invalid EDF path.")
             sys.exit(1)
-        viewer = MainViewer(vals['edf_path'], vals['model_path'],
-                            vals['threshold'], vals['keywords'])
-        viewer.show()
-        sys.exit(app.exec_())
+        edf_list = [edf_path]
+
+    viewer = MainViewer(edf_list, vals['model_path'], vals['threshold'],
+                        vals['keywords'], folder_mode=vals['folder_mode'])
+    viewer.show()
+    sys.exit(app.exec_())

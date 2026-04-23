@@ -78,11 +78,13 @@ def ensure_duration_filter(pred, min_len=5):
             i += 1
     return smoothed
 
-def sliding_window_inference(model, epochs_data, win_len=300, step=150, batch_size=4, device='cuda'):
+def sliding_window_inference(model, epochs_data, win_len=300, step=150, batch_size=4, device=None):
     """
     epochs_data: [total_epochs, 3, target_fs]
     Returns smoothed probabilties
     """
+    if device is None:
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
     model.eval()
     total_epochs = epochs_data.shape[0]
     
