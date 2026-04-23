@@ -737,10 +737,12 @@ class MainViewer(QMainWindow):
 
     def next_file(self):
         if self.edf_idx < len(self.edf_list) - 1:
+            self.save_results()
             self.load_file(self.edf_idx + 1)
 
     def open_new_file(self):
         """Open a file picker and load the chosen EDF without relaunching."""
+        self.save_results()
         p, _ = QFileDialog.getOpenFileName(self, "Select EDF File",
                                            os.path.dirname(self.edf_path),
                                            "EDF Files (*.edf)")
@@ -751,6 +753,7 @@ class MainViewer(QMainWindow):
 
     def open_new_folder(self):
         """Open a folder picker, rescan for EDFs, load first file."""
+        self.save_results()
         import glob
         p = QFileDialog.getExistingDirectory(self, "Select Folder",
                                              os.path.dirname(self.edf_path))
