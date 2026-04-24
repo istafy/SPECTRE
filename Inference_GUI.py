@@ -22,7 +22,7 @@ from PyQt5.QtWidgets import (
     QFileDialog, QDialog, QLineEdit, QSpinBox, QMessageBox, QDoubleSpinBox, QProgressDialog,
     QSlider
 )
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QThread, pyqtSignal
 import pyqtgraph as pg
 
 # Import model inference dependencies
@@ -54,6 +54,140 @@ def finite_copy(arr):
     a = arr.astype(np.float32, copy=False)
     return np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
 
+
+# ============================================================ Preprocessing Worker
+class PreprocessingWorker(QThread):
+    """Background thread that preprocesses all EDF files in a folder."""
+    progress = pyqtSignal(int, str)      # (percent, filename)
+    finished_preprocessing = pyqtSignal(list)  # list of preprocessed data dicts
+    error = pyqtSignal(str)
+
+    def __init__(self, edf_list, model_path, keywords, threshold, merge_gap):
+        super().__init__()
+        self.edf_list = edf_list
+        self.model_path = model_path
+        self.keywords = keywords
+        self.threshold = threshold
+        self.merge_gap = merge_gap
+        self._is_cancelled = False
+
+    def cancel(self):
+        self._is_cancelled = True
+
+    def run(self):
+        results = []
+        n_files = len(self.edf_list)
+        target_fs = 128
+
+        # Load model once
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        try:
+            model = SeizureClassifier(in_channels=3, samples_per_epoch=target_fs,
+                                      d_model=256, nhead=8, num_layers=4)
+            if os.path.exists(self.model_path):
+                model.load_state_dict(torch.load(self.model_path, map_location=device))
+            model.to(device).eval()
+        except Exception as e:
+            self.error.emit(f"Failed to load model: {e}")
+            return
+
+        for i, edf_path in enumerate(self.edf_list):
+            if self._is_cancelled:
+                break
+
+            fname = os.path.basename(edf_path)
+            self.progress.emit(int(i / n_files * 100), f"Processing {fname}...")
+
+            try:
+                # Load EDF
+                raw = mne.io.read_raw_edf(edf_path, preload=True, verbose=False)
+                fs = int(raw.info['sfreq'])
+                start_time = raw.info.get('meas_date', None)
+                ch_names = raw.ch_names
+                lp_kw, rf_kw, emg_kw = self.keywords
+                lp_ch  = next((ch for ch in ch_names if lp_kw  in ch), None)
+                rf_ch  = next((ch for ch in ch_names if rf_kw  in ch), None)
+                emg_ch = next((ch for ch in ch_names if emg_kw in ch), None)
+                if not all([lp_ch, rf_ch, emg_ch]):
+                    raise ValueError(f"Missing {lp_kw}/{rf_kw}/{emg_kw}. Found: {ch_names}")
+                data = raw.get_data(picks=[lp_ch, rf_ch, emg_ch])
+                del raw
+
+                # Filter signals
+                from scipy.signal import resample_poly
+                processed_full = []
+                processed_downsampled = []
+                for c in range(data.shape[0]):
+                    ch_data = data[c]
+                    ch_filt = bandpass_filter(ch_data, 0.5, 30, fs) if c < 2 \
+                              else bandpass_filter(ch_data, 5, 50, fs)
+                    processed_full.append(finite_copy(ch_filt))
+                    ch_res = resample_poly(ch_filt, up=target_fs, down=fs) \
+                             if fs != target_fs else ch_filt.copy()
+                    processed_downsampled.append(normalize(ch_res))
+                del data
+
+                filtered_data = np.stack(processed_full, axis=0).astype(np.float32)
+                del processed_full
+
+                # Run inference
+                model_input = np.stack(processed_downsampled, axis=0)
+                n_epochs = model_input.shape[1] // target_fs
+                model_input = model_input[:, :n_epochs * target_fs]
+                model_input = model_input.reshape(3, n_epochs, target_fs).transpose(1, 0, 2)
+                del processed_downsampled
+
+                avg_probs = sliding_window_inference(model, model_input, device=device)
+                seizure_prob = avg_probs[:, 1]
+                del avg_probs, model_input
+
+                # Threshold & extract events
+                pred = (seizure_prob > self.threshold).astype(int)
+                pred = ensure_duration_filter(pred, min_len=5)
+                events = self._extract_events(pred)
+                del pred
+
+                # Compute base Y limits
+                base_ylims = []
+                for ch_idx in range(3):
+                    p99 = float(np.nanpercentile(np.abs(filtered_data[ch_idx]), 99.0))
+                    base_ylims.append(p99 * 1.5)
+
+                results.append({
+                    'edf_path': edf_path,
+                    'filtered_data': filtered_data,
+                    'seizure_prob': seizure_prob,
+                    'events': events,
+                    'fs': fs,
+                    'start_time': start_time,
+                    'base_ylims': base_ylims,
+                    'filename': fname,
+                })
+                del seizure_prob
+
+            except Exception as e:
+                self.error.emit(f"Error processing {fname}: {e}")
+                continue
+
+        self.progress.emit(100, "Done!")
+        self.finished_preprocessing.emit(results)
+
+    def _extract_events(self, pred_labels):
+        events, i = [], 0
+        while i < len(pred_labels):
+            if pred_labels[i] == 1:
+                start = i
+                while i < len(pred_labels) and pred_labels[i] == 1:
+                    i += 1
+                if events and (start - events[-1]['end']) <= self.merge_gap:
+                    events[-1]['end'] = float(i)
+                    events[-1]['status'] = 'unconfirmed'
+                else:
+                    events.append({'start': float(start), 'end': float(i), 'status': 'unconfirmed'})
+            else:
+                i += 1
+        return events
+
 # ============================================================ Config Dialog
 class ConfigDialog(QDialog):
     def __init__(self, parent=None):
@@ -67,11 +201,14 @@ class ConfigDialog(QDialog):
         mode_row = QHBoxLayout(mode_box)
         self.radio_file   = QRadioButton("Single File")
         self.radio_folder = QRadioButton("Folder (recursive)")
+        self.radio_folder_preproc = QRadioButton("Folder (Preprocessed)")
         self.radio_file.setChecked(True)
         mode_row.addWidget(self.radio_file)
         mode_row.addWidget(self.radio_folder)
+        mode_row.addWidget(self.radio_folder_preproc)
         layout.addWidget(mode_box)
         self.radio_file.toggled.connect(self._toggle_mode)
+        self.radio_folder_preproc.toggled.connect(self._toggle_mode_preproc)
 
         # Single file row
         self.file_label = QLabel("EDF File Path:")
@@ -135,10 +272,21 @@ class ConfigDialog(QDialog):
         layout.addLayout(buttons)
 
     def _toggle_mode(self, file_mode):
-        self.file_label.setVisible(file_mode)
-        self.file_row_widget.setVisible(file_mode)
-        self.folder_label.setVisible(not file_mode)
-        self.folder_row_widget.setVisible(not file_mode)
+        # Show file row only in single file mode
+        is_file_mode = file_mode
+        self.file_label.setVisible(is_file_mode)
+        self.file_row_widget.setVisible(is_file_mode)
+        # Show folder row in both folder modes (not in single file mode)
+        folder_visible = not is_file_mode
+        self.folder_label.setVisible(folder_visible)
+        self.folder_row_widget.setVisible(folder_visible)
+
+    def _toggle_mode_preproc(self, preproc_mode):
+        # Same visibility as regular folder mode
+        self.file_label.setVisible(False)
+        self.file_row_widget.setVisible(False)
+        self.folder_label.setVisible(preproc_mode)
+        self.folder_row_widget.setVisible(preproc_mode)
 
     def browse_edf(self):
         p, _ = QFileDialog.getOpenFileName(self, "Select EDF File",
@@ -156,8 +304,10 @@ class ConfigDialog(QDialog):
 
     def get_values(self):
         folder_mode = self.radio_folder.isChecked()
+        folder_preproc_mode = self.radio_folder_preproc.isChecked()
         return {
             "folder_mode" : folder_mode,
+            "folder_preproc_mode": folder_preproc_mode,
             "edf_path"    : self.file_input.text().strip().strip('"').strip("'"),
             "folder_path" : self.folder_input.text().strip().strip('"').strip("'"),
             "model_path"  : self.model_input.text().strip().strip('"').strip("'"),
@@ -169,7 +319,8 @@ class ConfigDialog(QDialog):
 
 # ============================================================ Main Viewer
 class MainViewer(QMainWindow):
-    def __init__(self, edf_list, model_path, threshold, keywords, folder_mode=False):
+    def __init__(self, edf_list, model_path, threshold, keywords, folder_mode=False,
+                 preprocessed_data=None, folder_preproc_mode=False):
         super().__init__()
         self.setWindowTitle("Seizure Event Validation")
         self.setGeometry(100, 100, 1280, 820)
@@ -183,6 +334,10 @@ class MainViewer(QMainWindow):
         self.merge_gap  = 30
         self.keywords   = keywords
         self.folder_mode = folder_mode
+        self.folder_preproc_mode = folder_preproc_mode
+
+        # Preprocessed data cache (for folder preproc mode)
+        self.preprocessed_data = preprocessed_data
 
         # Data state
         self.fs            = 0
@@ -208,7 +363,12 @@ class MainViewer(QMainWindow):
 
         self.setup_gui()
         self._install_shortcuts()
-        self.run_inference_pipeline()
+        
+        if self.folder_preproc_mode and self.preprocessed_data:
+            # Use preprocessed data directly
+            self._load_preprocessed_file(0)
+        else:
+            self.run_inference_pipeline()
 
     # ---------------------------------------------------------------- GUI
     def setup_gui(self):
@@ -692,7 +852,53 @@ class MainViewer(QMainWindow):
         if self.current_event_idx < len(self.events) - 1:
             self.jump_to_event(self.current_event_idx + 1)
 
-    # ---------------------------------------------------------------- File nav
+    # ---------------------------------------------------------------- File nav (preprocessed mode)
+    def _load_preprocessed_file(self, idx):
+        """Load a file from preprocessed data cache (for folder preproc mode)."""
+        self.edf_idx  = idx
+        data = self.preprocessed_data[idx]
+        self.edf_path = data['edf_path']
+        self.fs = data['fs']
+        self.start_time = data['start_time']
+        self.filtered_data = data['filtered_data']
+        self.events = data['events']
+        self.base_ylims = data['base_ylims']
+
+        # Compute time axis
+        n_win = int(2 * self.context_s * self.fs)
+        self.n_window_samples = n_win
+        self.time_axis = np.linspace(-self.context_s, self.context_s, n_win,
+                                     endpoint=False, dtype=np.float32)
+        
+        self.current_event_idx = 0
+        self.view_center_s = self.context_s
+        
+        # Update file nav label
+        n_files = len(self.edf_list)
+        self.file_label.setText(
+            f"File {idx + 1} / {n_files}:  {os.path.basename(self.edf_path)}"
+        )
+        self.btn_prev_file.setEnabled(idx > 0)
+        self.btn_next_file.setEnabled(idx < n_files - 1)
+        
+        # Update UI
+        self.apply_ylims()
+        total_s = self.filtered_data.shape[1] / self.fs
+        self.slider.setMaximum(int(total_s))
+        
+        fname = os.path.basename(self.edf_path)
+        self.filename_label.setText(f"📄  {fname}")
+        self.setWindowTitle(f"Seizure Validation — {fname}")
+        
+        self.info_label.setText(f"Ready: {fname}")
+        
+        if not self.events:
+            self.info_label.setText("No events detected.")
+            self.plot_view()
+        else:
+            self.jump_to_event(0)
+
+    # ---------------------------------------------------------------- File nav (regular mode)
     def load_file(self, idx):
         """Reset all state and run the pipeline on edf_list[idx]."""
         self.edf_idx  = idx
@@ -733,12 +939,19 @@ class MainViewer(QMainWindow):
 
     def prev_file(self):
         if self.edf_idx > 0:
-            self.load_file(self.edf_idx - 1)
+            if self.folder_preproc_mode:
+                self.save_results()
+                self._load_preprocessed_file(self.edf_idx - 1)
+            else:
+                self.load_file(self.edf_idx - 1)
 
     def next_file(self):
         if self.edf_idx < len(self.edf_list) - 1:
             self.save_results()
-            self.load_file(self.edf_idx + 1)
+            if self.folder_preproc_mode:
+                self._load_preprocessed_file(self.edf_idx + 1)
+            else:
+                self.load_file(self.edf_idx + 1)
 
     def open_new_file(self):
         """Open a file picker and load the chosen EDF without relaunching."""
@@ -895,7 +1108,8 @@ if __name__ == "__main__":
 
     vals = dialog.get_values()
 
-    if vals['folder_mode']:
+    # Handle folder preproc mode separately
+    if vals.get('folder_preproc_mode'):
         folder = vals['folder_path']
         if not os.path.isdir(folder):
             QMessageBox.critical(None, "Error", f"Invalid folder: {folder}")
@@ -904,14 +1118,63 @@ if __name__ == "__main__":
         if not edf_list:
             QMessageBox.critical(None, "Error", f"No EDF files found in:\n{folder}")
             sys.exit(1)
+        
+        # Show preprocessing dialog
+        progress = QProgressDialog("Preprocessing files...", "Cancel", 0, 100, None)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setWindowTitle("Preprocessing")
+        progress.show()
+        
+        def on_progress(percent, status):
+            progress.setValue(percent)
+            progress.setLabelText(status)
+            QApplication.processEvents()
+        
+        def on_error(err_msg):
+            QMessageBox.critical(None, "Preprocessing Error", err_msg)
+            app.quit()
+        
+        def on_finished(preprocessed_data):
+            progress.close()
+            if not preprocessed_data:
+                QMessageBox.critical(None, "Error", "No files were successfully preprocessed.")
+                app.quit()
+                return
+            viewer = MainViewer(edf_list, vals['model_path'], vals['threshold'],
+                                vals['keywords'], folder_mode=False,
+                                preprocessed_data=preprocessed_data,
+                                folder_preproc_mode=True)
+            viewer.show()
+        
+        worker = PreprocessingWorker(edf_list, vals['model_path'], vals['keywords'],
+                                      vals['threshold'], merge_gap=30)
+        worker.progress.connect(on_progress)
+        worker.error.connect(on_error)
+        worker.finished_preprocessing.connect(on_finished)
+        progress.canceled.connect(worker.cancel)
+        worker.start()
+        sys.exit(app.exec_())
+    
+    elif vals['folder_mode']:
+        folder = vals['folder_path']
+        if not os.path.isdir(folder):
+            QMessageBox.critical(None, "Error", f"Invalid folder: {folder}")
+            sys.exit(1)
+        edf_list = sorted(glob.glob(os.path.join(folder, '**', '*.edf'), recursive=True))
+        if not edf_list:
+            QMessageBox.critical(None, "Error", f"No EDF files found in:\n{folder}")
+            sys.exit(1)
+        viewer = MainViewer(edf_list, vals['model_path'], vals['threshold'],
+                            vals['keywords'], folder_mode=True)
+        viewer.show()
+        sys.exit(app.exec_())
     else:
         edf_path = vals['edf_path']
         if not os.path.exists(edf_path):
             QMessageBox.critical(None, "Error", "Invalid EDF path.")
             sys.exit(1)
         edf_list = [edf_path]
-
-    viewer = MainViewer(edf_list, vals['model_path'], vals['threshold'],
-                        vals['keywords'], folder_mode=vals['folder_mode'])
-    viewer.show()
-    sys.exit(app.exec_())
+        viewer = MainViewer(edf_list, vals['model_path'], vals['threshold'],
+                            vals['keywords'], folder_mode=False)
+        viewer.show()
+        sys.exit(app.exec_())
