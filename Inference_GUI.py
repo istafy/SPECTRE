@@ -645,7 +645,13 @@ class MainViewer(QMainWindow):
             emg_ch = next((ch for ch in ch_names if emg_kw in ch), None)
             if not all([lp_ch, rf_ch, emg_ch]):
                 raise ValueError(f"Missing {lp_kw}/{rf_kw}/{emg_kw}. Found: {ch_names}")
-            data = raw.get_data(picks=[lp_ch, rf_ch, emg_ch])
+            # Extract channels individually to guarantee order: [LP, RF, EMG]
+            # (mne.get_data with a list of picks can sometimes return them in the original file order)
+            data = np.vstack([
+                raw.get_data(picks=lp_ch)[0],
+                raw.get_data(picks=rf_ch)[0],
+                raw.get_data(picks=emg_ch)[0]
+            ])
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load EDF:\n{e}")
             progress.close(); return
@@ -661,12 +667,20 @@ class MainViewer(QMainWindow):
         target_fs = 128
 
         for c in range(data.shape[0]):
-            ch_data = data[c]
-            ch_filt = bandpass_filter(ch_data, 0.5, 30, self.fs) if c < 2 \
-                      else bandpass_filter(ch_data, 5, 50, self.fs)
-            processed_full.append(finite_copy(ch_filt))
-            ch_res = resample_poly(ch_filt, up=target_fs, down=self.fs) \
-                     if self.fs != target_fs else ch_filt.copy()
+            ch_data = data[c] * 1e6  # Scale to microvolts for display
+            
+            if c < 2:
+                # EEG: 0.5-30 Hz for both display and model
+                ch_filt_disp  = bandpass_filter(ch_data, 0.5, 30, self.fs)
+                ch_filt_model = ch_filt_disp
+            else:
+                # EMG: 10-250 Hz for visual clarity, 5-50 Hz for the model (as trained)
+                ch_filt_disp  = bandpass_filter(ch_data, 10, min(250, self.fs/2 - 1), self.fs)
+                ch_filt_model = bandpass_filter(ch_data, 5, 50, self.fs)
+
+            processed_full.append(finite_copy(ch_filt_disp))
+            ch_res = resample_poly(ch_filt_model, up=target_fs, down=self.fs) \
+                     if self.fs != target_fs else ch_filt_model.copy()
             processed_downsampled.append(normalize(ch_res))
 
         self.filtered_data = np.stack(processed_full, axis=0).astype(np.float32)  # [3, N]
