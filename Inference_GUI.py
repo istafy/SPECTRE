@@ -62,13 +62,15 @@ class PreprocessingWorker(QThread):
     finished_preprocessing = pyqtSignal(list)  # list of preprocessed data dicts
     error = pyqtSignal(str)
 
-    def __init__(self, edf_list, model_path, keywords, threshold, merge_gap):
+    def __init__(self, edf_list, model_path, keywords, threshold, merge_gap, min_len=5, is_1ch_mode=False):
         super().__init__()
         self.edf_list = edf_list
         self.model_path = model_path
         self.keywords = keywords
         self.threshold = threshold
         self.merge_gap = merge_gap
+        self.min_len = min_len
+        self.is_1ch_mode = is_1ch_mode
         self._is_cancelled = False
 
     def cancel(self):
@@ -104,13 +106,22 @@ class PreprocessingWorker(QThread):
                 fs = int(raw.info['sfreq'])
                 start_time = raw.info.get('meas_date', None)
                 ch_names = raw.ch_names
-                lp_kw, rf_kw, emg_kw = self.keywords
-                lp_ch  = next((ch for ch in ch_names if lp_kw  in ch), None)
-                rf_ch  = next((ch for ch in ch_names if rf_kw  in ch), None)
-                emg_ch = next((ch for ch in ch_names if emg_kw in ch), None)
-                if not all([lp_ch, rf_ch, emg_ch]):
-                    raise ValueError(f"Missing {lp_kw}/{rf_kw}/{emg_kw}. Found: {ch_names}")
-                data = raw.get_data(picks=[lp_ch, rf_ch, emg_ch])
+                if self.is_1ch_mode:
+                    eeg_kw = self.keywords[0]
+                    eeg_ch = next((ch for ch in ch_names if eeg_kw in ch), None)
+                    if not eeg_ch:
+                        raise ValueError(f"Missing {eeg_kw}. Found: {ch_names}")
+                    eeg_data = raw.get_data(picks=eeg_ch)[0]
+                    emg_data = np.zeros_like(eeg_data)
+                    data = np.vstack([eeg_data, eeg_data, emg_data])
+                else:
+                    lp_kw, rf_kw, emg_kw = self.keywords
+                    lp_ch  = next((ch for ch in ch_names if lp_kw  in ch), None)
+                    rf_ch  = next((ch for ch in ch_names if rf_kw  in ch), None)
+                    emg_ch = next((ch for ch in ch_names if emg_kw in ch), None)
+                    if not all([lp_ch, rf_ch, emg_ch]):
+                        raise ValueError(f"Missing {lp_kw}/{rf_kw}/{emg_kw}. Found: {ch_names}")
+                    data = raw.get_data(picks=[lp_ch, rf_ch, emg_ch])
                 del raw
 
                 # Filter signals
@@ -143,7 +154,7 @@ class PreprocessingWorker(QThread):
 
                 # Threshold & extract events
                 pred = (seizure_prob > self.threshold).astype(int)
-                pred = ensure_duration_filter(pred, min_len=5)
+                pred = ensure_duration_filter(pred, min_len=self.min_len)
                 events = self._extract_events(pred)
                 del pred
 
@@ -195,8 +206,20 @@ class ConfigDialog(QDialog):
         self.setWindowTitle("Inference Setup")
         layout = QVBoxLayout(self)
 
-        # Mode toggle
         from PyQt5.QtWidgets import QRadioButton, QButtonGroup, QGroupBox
+        
+        # Channel Mode toggle
+        ch_mode_box = QGroupBox("Channel Mode")
+        ch_mode_row = QHBoxLayout(ch_mode_box)
+        self.radio_3ch = QRadioButton("3 Channels (EEG1, EEG2, EMG)")
+        self.radio_1ch = QRadioButton("1 Channel (EEG only)")
+        self.radio_3ch.setChecked(True)
+        ch_mode_row.addWidget(self.radio_3ch)
+        ch_mode_row.addWidget(self.radio_1ch)
+        layout.addWidget(ch_mode_box)
+        self.radio_1ch.toggled.connect(self._toggle_ch_mode)
+
+        # Mode toggle
         mode_box = QGroupBox("Input Mode")
         mode_row = QHBoxLayout(mode_box)
         self.radio_file   = QRadioButton("Single File")
@@ -251,9 +274,12 @@ class ConfigDialog(QDialog):
         self.lp_input  = QLineEdit("LP")
         self.rf_input  = QLineEdit("RF")
         self.emg_input = QLineEdit("EMG")
-        ch_layout.addWidget(QLabel("EEG1:")); ch_layout.addWidget(self.lp_input)
-        ch_layout.addWidget(QLabel("EEG2:")); ch_layout.addWidget(self.rf_input)
-        ch_layout.addWidget(QLabel("EMG:"));  ch_layout.addWidget(self.emg_input)
+        self.lbl_lp = QLabel("EEG1 (LP):")
+        self.lbl_rf = QLabel("EEG2 (RF):")
+        self.lbl_emg = QLabel("EMG:")
+        ch_layout.addWidget(self.lbl_lp); ch_layout.addWidget(self.lp_input)
+        ch_layout.addWidget(self.lbl_rf); ch_layout.addWidget(self.rf_input)
+        ch_layout.addWidget(self.lbl_emg);  ch_layout.addWidget(self.emg_input)
         layout.addLayout(ch_layout)
 
         # Threshold
@@ -264,12 +290,36 @@ class ConfigDialog(QDialog):
         self.thr_spin.setSingleStep(0.05)
         layout.addWidget(self.thr_spin)
 
+        # Min Duration
+        layout.addWidget(QLabel("Minimum Duration (s):"))
+        self.min_len_spin = QSpinBox()
+        self.min_len_spin.setRange(1, 60)
+        self.min_len_spin.setValue(5)
+        self.min_len_spin.setSingleStep(1)
+        layout.addWidget(self.min_len_spin)
+
         # OK / Cancel
         buttons = QHBoxLayout()
         ok = QPushButton("Run Inference"); ok.clicked.connect(self.accept)
         cancel = QPushButton("Cancel");    cancel.clicked.connect(self.reject)
         buttons.addWidget(ok); buttons.addWidget(cancel)
         layout.addLayout(buttons)
+
+    def _toggle_ch_mode(self):
+        is_1ch = self.radio_1ch.isChecked()
+        self.lbl_rf.setVisible(not is_1ch)
+        self.rf_input.setVisible(not is_1ch)
+        self.lbl_emg.setVisible(not is_1ch)
+        self.emg_input.setVisible(not is_1ch)
+        if is_1ch:
+            self.lbl_lp.setText("EEG:")
+            # If default LP was left, maybe set to EEG
+            if self.lp_input.text() == "LP":
+                self.lp_input.setText("EEG")
+        else:
+            self.lbl_lp.setText("EEG1 (LP):")
+            if self.lp_input.text() == "EEG":
+                self.lp_input.setText("LP")
 
     def _toggle_mode(self, file_mode):
         # Show file row only in single file mode
@@ -306,12 +356,14 @@ class ConfigDialog(QDialog):
         folder_mode = self.radio_folder.isChecked()
         folder_preproc_mode = self.radio_folder_preproc.isChecked()
         return {
+            "is_1ch_mode" : self.radio_1ch.isChecked(),
             "folder_mode" : folder_mode,
             "folder_preproc_mode": folder_preproc_mode,
             "edf_path"    : self.file_input.text().strip().strip('"').strip("'"),
             "folder_path" : self.folder_input.text().strip().strip('"').strip("'"),
             "model_path"  : self.model_input.text().strip().strip('"').strip("'"),
             "threshold"   : self.thr_spin.value(),
+            "min_len"     : self.min_len_spin.value(),
             "keywords"    : [self.lp_input.text().strip(),
                              self.rf_input.text().strip(),
                              self.emg_input.text().strip()],
@@ -320,7 +372,7 @@ class ConfigDialog(QDialog):
 # ============================================================ Main Viewer
 class MainViewer(QMainWindow):
     def __init__(self, edf_list, model_path, threshold, keywords, folder_mode=False,
-                 preprocessed_data=None, folder_preproc_mode=False):
+                 preprocessed_data=None, folder_preproc_mode=False, min_len=5, is_1ch_mode=False):
         super().__init__()
         self.setWindowTitle("Seizure Event Validation")
         self.setGeometry(100, 100, 1280, 820)
@@ -332,9 +384,11 @@ class MainViewer(QMainWindow):
         self.model_path = model_path
         self.threshold  = threshold
         self.merge_gap  = 30
+        self.min_len    = min_len
         self.keywords   = keywords
         self.folder_mode = folder_mode
         self.folder_preproc_mode = folder_preproc_mode
+        self.is_1ch_mode = is_1ch_mode
 
         # Preprocessed data cache (for folder preproc mode)
         self.preprocessed_data = preprocessed_data
@@ -412,7 +466,10 @@ class MainViewer(QMainWindow):
 
         self.plots  = []
         self.curves = []
-        titles = ["EEG 1 (LP)", "EEG 2 (RF)", "EMG"]
+        if self.is_1ch_mode:
+            titles = ["EEG 1"]
+        else:
+            titles = ["EEG 1 (LP)", "EEG 2 (RF)", "EMG"]
 
         for title in titles:
             p = pg.PlotWidget(background='w')
@@ -450,6 +507,15 @@ class MainViewer(QMainWindow):
         self.merge_spin.setValue(self.merge_gap)
         self.merge_spin.valueChanged.connect(self.on_merge_gap_changed)
         ctrl.addWidget(self.merge_spin)
+        ctrl.addSpacing(15)
+
+        ctrl.addWidget(QLabel("Min Duration (s):"))
+        self.min_len_spin = QSpinBox()
+        self.min_len_spin.setRange(1, 60)
+        self.min_len_spin.setSingleStep(1)
+        self.min_len_spin.setValue(self.min_len)
+        self.min_len_spin.valueChanged.connect(self.on_min_len_changed)
+        ctrl.addWidget(self.min_len_spin)
         ctrl.addSpacing(15)
 
         ctrl.addWidget(QLabel("Y Gain:"))
@@ -548,7 +614,7 @@ class MainViewer(QMainWindow):
         """Apply base_ylims divided by y_gain to all plots."""
         if not self.base_ylims:
             return
-        for i in range(3):
+        for i in range(len(self.plots)):
             half = self.base_ylims[i] / self.y_gain
             self.plots[i].setYRange(-half, half, padding=0)
 
@@ -611,11 +677,15 @@ class MainViewer(QMainWindow):
         self.merge_gap = value
         self.recompute_events()
 
+    def on_min_len_changed(self, value):
+        self.min_len = value
+        self.recompute_events()
+
     def recompute_events(self):
         if not hasattr(self, 'seizure_prob'):
             return
         pred = (self.seizure_prob > self.threshold).astype(int)
-        pred = ensure_duration_filter(pred, min_len=5)
+        pred = ensure_duration_filter(pred, min_len=self.min_len)
         self.events = self.extract_events(pred)
         self.current_event_idx = 0
         if not self.events:
@@ -639,19 +709,28 @@ class MainViewer(QMainWindow):
             self.fs         = int(raw.info['sfreq'])
             self.start_time = raw.info.get('meas_date', None)
             ch_names = raw.ch_names
-            lp_kw, rf_kw, emg_kw = self.keywords
-            lp_ch  = next((ch for ch in ch_names if lp_kw  in ch), None)
-            rf_ch  = next((ch for ch in ch_names if rf_kw  in ch), None)
-            emg_ch = next((ch for ch in ch_names if emg_kw in ch), None)
-            if not all([lp_ch, rf_ch, emg_ch]):
-                raise ValueError(f"Missing {lp_kw}/{rf_kw}/{emg_kw}. Found: {ch_names}")
-            # Extract channels individually to guarantee order: [LP, RF, EMG]
-            # (mne.get_data with a list of picks can sometimes return them in the original file order)
-            data = np.vstack([
-                raw.get_data(picks=lp_ch)[0],
-                raw.get_data(picks=rf_ch)[0],
-                raw.get_data(picks=emg_ch)[0]
-            ])
+            if self.is_1ch_mode:
+                eeg_kw = self.keywords[0]
+                eeg_ch = next((ch for ch in ch_names if eeg_kw in ch), None)
+                if not eeg_ch:
+                    raise ValueError(f"Missing {eeg_kw}. Found: {ch_names}")
+                eeg_data = raw.get_data(picks=eeg_ch)[0]
+                emg_data = np.zeros_like(eeg_data)
+                data = np.vstack([eeg_data, eeg_data, emg_data])
+            else:
+                lp_kw, rf_kw, emg_kw = self.keywords
+                lp_ch  = next((ch for ch in ch_names if lp_kw  in ch), None)
+                rf_ch  = next((ch for ch in ch_names if rf_kw  in ch), None)
+                emg_ch = next((ch for ch in ch_names if emg_kw in ch), None)
+                if not all([lp_ch, rf_ch, emg_ch]):
+                    raise ValueError(f"Missing {lp_kw}/{rf_kw}/{emg_kw}. Found: {ch_names}")
+                # Extract channels individually to guarantee order: [LP, RF, EMG]
+                # (mne.get_data with a list of picks can sometimes return them in the original file order)
+                data = np.vstack([
+                    raw.get_data(picks=lp_ch)[0],
+                    raw.get_data(picks=rf_ch)[0],
+                    raw.get_data(picks=emg_ch)[0]
+                ])
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load EDF:\n{e}")
             progress.close(); return
@@ -711,7 +790,7 @@ class MainViewer(QMainWindow):
 
         # 4. Threshold & events
         pred = (self.seizure_prob > self.threshold).astype(int)
-        pred = ensure_duration_filter(pred, min_len=5)
+        pred = ensure_duration_filter(pred, min_len=self.min_len)
         self.events = self.extract_events(pred)
 
         # 5. Fixed time axis  ← KEY: same length every plot_view() call
@@ -795,7 +874,7 @@ class MainViewer(QMainWindow):
         s_idx      = max(0, s_idx)
         e_idx      = min(self.filtered_data.shape[1], e_idx)
 
-        for i in range(3):
+        for i in range(len(self.plots)):
             seg = self.filtered_data[i, s_idx:e_idx]
             if pad_before > 0 or pad_after > 0:
                 seg = np.pad(seg, (pad_before, pad_after), mode='constant')
@@ -1157,11 +1236,11 @@ if __name__ == "__main__":
             viewer = MainViewer(edf_list, vals['model_path'], vals['threshold'],
                                 vals['keywords'], folder_mode=False,
                                 preprocessed_data=preprocessed_data,
-                                folder_preproc_mode=True)
+                                folder_preproc_mode=True, min_len=vals['min_len'], is_1ch_mode=vals['is_1ch_mode'])
             viewer.show()
         
         worker = PreprocessingWorker(edf_list, vals['model_path'], vals['keywords'],
-                                      vals['threshold'], merge_gap=30)
+                                      vals['threshold'], merge_gap=30, min_len=vals['min_len'], is_1ch_mode=vals['is_1ch_mode'])
         worker.progress.connect(on_progress)
         worker.error.connect(on_error)
         worker.finished_preprocessing.connect(on_finished)
@@ -1179,7 +1258,7 @@ if __name__ == "__main__":
             QMessageBox.critical(None, "Error", f"No EDF files found in:\n{folder}")
             sys.exit(1)
         viewer = MainViewer(edf_list, vals['model_path'], vals['threshold'],
-                            vals['keywords'], folder_mode=True)
+                            vals['keywords'], folder_mode=True, min_len=vals['min_len'], is_1ch_mode=vals['is_1ch_mode'])
         viewer.show()
         sys.exit(app.exec_())
     else:
@@ -1189,6 +1268,6 @@ if __name__ == "__main__":
             sys.exit(1)
         edf_list = [edf_path]
         viewer = MainViewer(edf_list, vals['model_path'], vals['threshold'],
-                            vals['keywords'], folder_mode=False)
+                            vals['keywords'], folder_mode=False, min_len=vals['min_len'], is_1ch_mode=vals['is_1ch_mode'])
         viewer.show()
         sys.exit(app.exec_())

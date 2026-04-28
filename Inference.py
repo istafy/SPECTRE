@@ -19,19 +19,32 @@ def bandpass_filter(data, lowcut, highcut, fs, order=4):
 def normalize(data):
     return (data - np.mean(data)) / (np.std(data) + 1e-8)
 
-def load_and_preprocess(edf_path, target_fs=128):
+def load_and_preprocess(edf_path, target_fs=128, single_channel=False, eeg_keyword='EEG'):
     raw = mne.io.read_raw_edf(edf_path, preload=True, verbose=False)
     fs = int(raw.info['sfreq'])
     ch_names = raw.ch_names
     
-    lp_ch = next((ch for ch in ch_names if 'LP' in ch), None)
-    rf_ch = next((ch for ch in ch_names if 'RF' in ch), None)
-    emg_ch = next((ch for ch in ch_names if 'EMG' in ch), None)
-    
-    if not all([lp_ch, rf_ch, emg_ch]):
-        raise ValueError(f"Missing LP, RF, or EMG channel in {edf_path}. Found: {ch_names}")
+    if single_channel:
+        eeg_ch = next((ch for ch in ch_names if eeg_keyword in ch), None)
+        if not eeg_ch:
+            raise ValueError(f"Missing {eeg_keyword} channel in {edf_path}. Found: {ch_names}")
+        eeg_data = raw.get_data(picks=eeg_ch)[0]
+        emg_data = np.zeros_like(eeg_data)
+        data = np.vstack([eeg_data, eeg_data, emg_data])
+    else:
+        lp_ch = next((ch for ch in ch_names if 'LP' in ch), None)
+        rf_ch = next((ch for ch in ch_names if 'RF' in ch), None)
+        emg_ch = next((ch for ch in ch_names if 'EMG' in ch), None)
         
-    data = raw.get_data(picks=[lp_ch, rf_ch, emg_ch])
+        if not all([lp_ch, rf_ch, emg_ch]):
+            raise ValueError(f"Missing LP, RF, or EMG channel in {edf_path}. Found: {ch_names}")
+            
+        # Ensure strict [LP, RF, EMG] order
+        data = np.vstack([
+            raw.get_data(picks=lp_ch)[0],
+            raw.get_data(picks=rf_ch)[0],
+            raw.get_data(picks=emg_ch)[0]
+        ])
     epoch_len = int(fs)
     n_epochs = data.shape[1] // epoch_len
     data = data[:, :n_epochs * epoch_len]
@@ -130,7 +143,7 @@ def sliding_window_inference(model, epochs_data, win_len=300, step=150, batch_si
          
     return avg_probs[:total_epochs]
 
-def run_inference(edf_path, model_path, output_mat_path, threshold=0.40):
+def run_inference(edf_path, model_path, output_mat_path, threshold=0.40, min_len=5, single_channel=False, eeg_keyword='EEG'):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Loading model on {device}...")
     model = SeizureClassifier()
@@ -143,7 +156,7 @@ def run_inference(edf_path, model_path, output_mat_path, threshold=0.40):
     model.to(device)
     
     print(f"Loading data from {edf_path}...")
-    epochs_data = load_and_preprocess(edf_path)
+    epochs_data = load_and_preprocess(edf_path, single_channel=single_channel, eeg_keyword=eeg_keyword)
     
     print("Running sliding window inference...")
     avg_probs = sliding_window_inference(model, epochs_data, device=device)
@@ -152,7 +165,7 @@ def run_inference(edf_path, model_path, output_mat_path, threshold=0.40):
     seizure_prob = avg_probs[:, 1]
     
     pred_labels = (seizure_prob > threshold).astype(int)
-    pred_labels = ensure_duration_filter(pred_labels, min_len=5)
+    pred_labels = ensure_duration_filter(pred_labels, min_len=min_len)
     
     sio.savemat(output_mat_path, {
         'label': pred_labels.reshape(1, -1),
@@ -167,4 +180,4 @@ if __name__ == "__main__":
     model_weight = r"M:\Alex\Python\Seizure detection V2\best_seizure_model.pth"
     out_mat = r"M:\Alex\Python\Seizure detection V2\11B1_CD1F_Cohort9_01-24-25_reduced_pred.mat"
     
-    run_inference(val_edf, model_weight, out_mat, threshold=0.40)
+    run_inference(val_edf, model_weight, out_mat, threshold=0.40, min_len=5)
