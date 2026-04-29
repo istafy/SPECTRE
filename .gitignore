@@ -8,3 +8,6 @@ __pycache__
 *.bat
 *.spec
 *.txt
+check_edf2.py
+check_edf.py
+Event_labeler_dialog_V5.py
