@@ -1,6 +1,6 @@
-# Seizure Detection System
+# SPECTRE
 
-A deep learning-based system for automated seizure detection from EEG/EMG recordings. The project provides both a graphical user interface (GUI) for manual validation and a Python pipeline for batch processing and model retraining.
+SPECTRE-Seizure Pattern Extraction and Classification Tool for Rodent EEG is a deep learning-based system for automated seizure detection from EEG/EMG recordings. The project provides both a graphical user interface (GUI) for manual validation and a Python pipeline for batch processing and model retraining.
 
 ## Table of Contents
 
