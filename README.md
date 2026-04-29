@@ -272,31 +272,3 @@ Seizure detection V2/
 ├── environment.yml       # Conda environment specification
 └── README.md
 ```
-
----
-
-## Model Architecture
-
-The [`SeizureClassifier`](SeizureClassifier.py:62) is a Transformer-based sequence classifier:
-
-```
-Input: [B, win_len=300, channels=3, samples_per_epoch=128]
-        ↓
-1. CNN Epoch Encoder (per-epoch)
-   Conv1d(3→32) → BN → ReLU → MaxPool
-   Conv1d(32→64) → BN → ReLU → MaxPool
-   Conv1d(64→128) → BN → ReLU → AdaptiveAvgPool
-   FC(128→256)
-   ↓
-   [B*win_len, 256]
-        ↓
-2. Reshape to [B, win_len, 256]
-        ↓
-3. Positional Encoding + Transformer Encoder (4 layers, 8 heads)
-        ↓
-4. Classification Head: Linear(256→128) → ReLU → Dropout → Linear(128→2)
-        ↓
-Output: [B, win_len, 2] (logits per epoch)
-```
-
-Sliding window inference uses a 300-epoch window with 150-epoch step, averaging probabilities across overlapping windows for smooth predictions.
