@@ -5,3 +5,6 @@ __pycache__
 .vscode
 *.xlsx
 *.pyc
+*.bat
+*.spec
+*.txt
