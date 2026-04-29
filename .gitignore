@@ -1,0 +1,7 @@
+dist
+build
+/Seizure_detection_V2.spec
+__pycache__
+.vscode
+*.xlsx
+*.pyc
